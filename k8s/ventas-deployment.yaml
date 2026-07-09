@@ -1,0 +1,32 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ventas-backend
+  namespace: despacho
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: ventas-backend
+  template:
+    metadata:
+      labels:
+        app: ventas-backend
+    spec:
+      containers:
+        - name: ventas-backend
+          # El pipeline de GitHub Actions actualiza esta imagen automáticamente
+          # (kubectl set image) en cada deploy. Este valor es solo el inicial.
+          image: 877747740414.dkr.ecr.us-east-1.amazonaws.com/ventas-backend:latest
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - secretRef:
+                name: db-credentials
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"

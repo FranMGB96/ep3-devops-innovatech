@@ -1,0 +1,32 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: despachos-backend
+  namespace: despacho
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: despachos-backend
+  template:
+    metadata:
+      labels:
+        app: despachos-backend
+    spec:
+      containers:
+        - name: despachos-backend
+          # El pipeline de GitHub Actions actualiza esta imagen automáticamente
+          # (kubectl set image) en cada deploy. Este valor es solo el inicial.
+          image: 877747740414.dkr.ecr.us-east-1.amazonaws.com/despachos-backend:latest
+          ports:
+            - containerPort: 8081
+          envFrom:
+            - secretRef:
+                name: db-credentials
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"

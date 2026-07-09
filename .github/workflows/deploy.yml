@@ -1,0 +1,146 @@
+name: Build, Push y Deploy a EKS
+
+# Se ejecuta automáticamente en cada push a main.
+# (Se puede optimizar después con "paths:" para que cada job solo corra si
+# cambió su propia carpeta; se deja simple por ahora para que el flujo
+# completo sea fácil de demostrar y depurar.)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: # permite además correrlo manualmente desde la pestaña Actions
+
+env:
+  AWS_REGION: us-east-1
+  EKS_CLUSTER_NAME: ${{ secrets.EKS_CLUSTER_NAME }}
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+
+jobs:
+  # ------------------------------------------------------------------
+  # 1) Build + Push de las 3 imágenes a ECR
+  # ------------------------------------------------------------------
+  build-and-push:
+    runs-on: ubuntu-latest
+    outputs:
+      image-tag: ${{ steps.vars.outputs.image_tag }}
+    steps:
+      - name: Checkout del código
+        uses: actions/checkout@v4
+
+      - name: Definir tag de imagen (SHA del commit)
+        id: vars
+        run: echo "image_tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Configurar credenciales de AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login en Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build y Push - Backend Ventas
+        uses: docker/build-push-action@v6
+        with:
+          context: ./back-Ventas_SpringBoot/Springboot-API-REST
+          push: true
+          tags: |
+            ${{ env.ECR_REGISTRY }}/ventas-backend:${{ steps.vars.outputs.image_tag }}
+            ${{ env.ECR_REGISTRY }}/ventas-backend:latest
+
+      - name: Build y Push - Backend Despachos
+        uses: docker/build-push-action@v6
+        with:
+          context: ./back-Despachos_SpringBoot/Springboot-API-REST-DESPACHO
+          push: true
+          tags: |
+            ${{ env.ECR_REGISTRY }}/despachos-backend:${{ steps.vars.outputs.image_tag }}
+            ${{ env.ECR_REGISTRY }}/despachos-backend:latest
+
+      - name: Generar .env.production para el frontend
+        # El archivo está en .gitignore por seguridad/buenas prácticas, así que
+        # no llega al checkout. Vite lo necesita físicamente en el build context
+        # antes de "npm run build", por eso se genera aquí a partir de los Secrets.
+        run: |
+          cat <<EOF > ./front_despacho/.env.production
+          VITE_VENTAS_API_URL=${{ secrets.VITE_VENTAS_API_URL }}
+          VITE_DESPACHOS_API_URL=${{ secrets.VITE_DESPACHOS_API_URL }}
+          EOF
+
+      - name: Build y Push - Frontend
+        uses: docker/build-push-action@v6
+        with:
+          context: ./front_despacho
+          push: true
+          tags: |
+            ${{ env.ECR_REGISTRY }}/front-despacho:${{ steps.vars.outputs.image_tag }}
+            ${{ env.ECR_REGISTRY }}/front-despacho:latest
+
+  # ------------------------------------------------------------------
+  # 2) Deploy a EKS
+  # ------------------------------------------------------------------
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del código
+        uses: actions/checkout@v4
+
+      - name: Configurar credenciales de AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Instalar kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Configurar acceso al clúster EKS
+        run: aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.EKS_CLUSTER_NAME }}
+
+      - name: Aplicar namespace
+        run: kubectl apply -f k8s/namespace.yaml
+
+      - name: Crear/actualizar Secret de credenciales de BD
+        # El secret nunca se guarda en el repo: se arma en el momento a partir
+        # de los Secrets de GitHub y se aplica de forma idempotente.
+        run: |
+          kubectl create secret generic db-credentials \
+            --namespace despacho \
+            --from-literal=DB_ENDPOINT="${{ secrets.DB_ENDPOINT }}" \
+            --from-literal=DB_PORT="${{ secrets.DB_PORT }}" \
+            --from-literal=DB_NAME="${{ secrets.DB_NAME }}" \
+            --from-literal=DB_USERNAME="${{ secrets.DB_USERNAME }}" \
+            --from-literal=DB_PASSWORD="${{ secrets.DB_PASSWORD }}" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Aplicar manifiestos (Deployments, Services, HPA)
+        run: kubectl apply -f k8s/
+
+      - name: Actualizar imágenes en los Deployments
+        run: |
+          kubectl set image deployment/ventas-backend \
+            ventas-backend=${{ env.ECR_REGISTRY }}/ventas-backend:${{ needs.build-and-push.outputs.image-tag }} \
+            -n despacho
+
+          kubectl set image deployment/despachos-backend \
+            despachos-backend=${{ env.ECR_REGISTRY }}/despachos-backend:${{ needs.build-and-push.outputs.image-tag }} \
+            -n despacho
+
+          kubectl set image deployment/front-despacho \
+            front-despacho=${{ env.ECR_REGISTRY }}/front-despacho:${{ needs.build-and-push.outputs.image-tag }} \
+            -n despacho
+
+      - name: Esperar a que los rollouts terminen
+        run: |
+          kubectl rollout status deployment/ventas-backend -n despacho --timeout=180s
+          kubectl rollout status deployment/despachos-backend -n despacho --timeout=180s
+          kubectl rollout status deployment/front-despacho -n despacho --timeout=180s
+
+      - name: Mostrar URLs públicas (Load Balancers)
+        run: kubectl get svc -n despacho
